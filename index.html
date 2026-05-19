@@ -1,0 +1,794 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>조정식을 잡아라!</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html, body {
+    width:100%; height:100%;
+    background:#000;
+    overflow:hidden;
+    touch-action:none;
+    -webkit-user-select:none; user-select:none;
+    font-family:'Courier New',monospace;
+  }
+  body { display:flex; justify-content:center; align-items:flex-start; }
+  #gameWrapper {
+    position:relative;
+    width:480px; height:640px;
+    transform-origin:top center;
+    flex-shrink:0;
+  }
+  canvas { display:block; image-rendering:pixelated; width:480px; height:640px; }
+  video { display:none; }
+</style>
+</head>
+<body>
+<div id="gameWrapper">
+  <canvas id="gameCanvas" width="480" height="640"></canvas>
+  <video id="webcam" autoplay muted playsinline></video>
+</div>
+
+<!-- MediaPipe Hands -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx    = canvas.getContext('2d');
+const video  = document.getElementById('webcam');
+const W = canvas.width, H = canvas.height;
+
+// ── 화면 맞춤 (모바일/데스크탑 공통) ────────────────────────────
+function fitToScreen() {
+  const scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+  const el = document.getElementById('gameWrapper');
+  el.style.transform = `scale(${scale})`;
+  el.style.marginTop = `${(window.innerHeight - H * scale) / 2}px`;
+}
+window.addEventListener('resize', fitToScreen);
+fitToScreen();
+
+// ── 상태 ─────────────────────────────────────────────────────
+const S = { TITLE:'title', LOADING:'loading', GUIDE:'guide', PLAY:'play', OVER:'over' };
+let state = S.TITLE;
+
+// ── 게임 변수 ─────────────────────────────────────────────────
+let score = 0, lives = 3;
+let enemies = [], particles = [];
+let spawnInterval = 2000, lastEnemyTime = 0;
+let frameCount = 0, warningTimer = 0, gameOverAnim = 0;
+let catchFlash = 0;   // 포획 성공 시 화면 플래시
+
+// ── 손 추적 상태 ──────────────────────────────────────────────
+let handVisible     = false;
+let fingerGunActive = false;
+let handLostTimer   = 0;        // 손 잠깐 사라져도 버퍼
+const HAND_GRACE    = 6;        // grace 프레임 수
+let aimX = W/2, aimY = H/2;
+let currentLandmarks = null;
+let fingerGunHoldTimer = 0;
+const HOLD_FRAMES_NEEDED = 45; // ~1.5초 유지 시 게임 시작
+
+// ── 별 (타이틀/로딩 배경) ──────────────────────────────────────
+const stars = Array.from({length:55}, ()=>({
+  x:Math.random()*W, y:Math.random()*H,
+  size:Math.random()<0.3?2:1, speed:Math.random()*0.3+0.1
+}));
+
+// 타이틀 배경용 낙하 캐릭터
+const titleBgChars = Array.from({length:6}, (_,i)=>({
+  x: 30 + i*78 + Math.random()*30,
+  y: Math.random()*H,
+  speed: 0.25+Math.random()*0.35,
+  alpha: 0.06+Math.random()*0.1,
+}));
+
+// ── 픽셀 아트: 조정식 (15×27 px, 2px/cell) ───────────────────
+function drawJeongsik(x, y, flicker=false) {
+  if(flicker) ctx.globalAlpha = Math.random()>0.4?1:0.25;
+  const p=2;
+  const C = {
+    hair:'#2c1810', skin:'#f5cba7', eye:'#111',
+    shirt:'#7f8c8d', pants:'#1a1a2e', shoe:'#111', mouth:'#c0392b'
+  };
+
+  // 머리카락
+  ctx.fillStyle=C.hair;
+  [[0,0],[1,0],[2,0],[3,0],[4,0],[5,0],[6,0],[7,0],[8,0],[9,0],[10,0],[11,0],[12,0],[13,0],[14,0],
+   [0,1],[1,1],[13,1],[14,1],[0,2],[14,2]
+  ].forEach(([c,r])=>ctx.fillRect(x+c*p,y+r*p,p,p));
+
+  // 얼굴
+  ctx.fillStyle=C.skin;
+  ctx.fillRect(x+2*p, y+2*p, 11*p, 8*p);
+
+  // 눈
+  ctx.fillStyle=C.eye;
+  ctx.fillRect(x+4*p,y+3*p,p,p);
+  ctx.fillRect(x+9*p,y+3*p,p,p);
+
+  // 눈썹
+  ctx.fillStyle=C.hair;
+  ctx.fillRect(x+3*p,y+2*p,3*p,p);
+  ctx.fillRect(x+8*p,y+2*p,3*p,p);
+
+  // 코
+  ctx.fillStyle='#d4a574';
+  ctx.fillRect(x+6*p,y+5*p,p,p);
+
+  // 입
+  ctx.fillStyle=C.mouth;
+  ctx.fillRect(x+5*p,y+8*p,5*p,p);
+
+  // 셔츠 (회색)
+  ctx.fillStyle=C.shirt;
+  for(let r=0;r<9;r++) ctx.fillRect(x+(r<2?2:0)*p, y+(10+r)*p, (r<2?11:15)*p, p);
+
+  // 바지 (검은)
+  ctx.fillStyle=C.pants;
+  for(let r=0;r<9;r++) {
+    ctx.fillRect(x, y+(19+r)*p, 15*p, p);
+    if(r>=4) { // 다리 사이 틈
+      ctx.clearRect(x+6*p, y+(19+r)*p, 3*p, p);
+    }
+  }
+
+  // 신발
+  ctx.fillStyle=C.shoe;
+  ctx.fillRect(x,      y+27*p, 6*p, 2*p);
+  ctx.fillRect(x+9*p,  y+27*p, 6*p, 2*p);
+
+  ctx.globalAlpha=1;
+}
+
+// ── 모바일 탭 버튼 ───────────────────────────────────────────
+function drawTapBtn() {
+  const onTgt = isOnTarget();
+  const bx = W/2-80, by = H-70, bw = 160, bh = 55;
+  const pulse = 0.75 + Math.sin(frameCount*0.1)*0.2;
+
+  // 배경
+  ctx.fillStyle = onTgt
+    ? `rgba(210,45,45,${pulse})`
+    : `rgba(25,120,70,${pulse})`;
+  ctx.fillRect(bx, by, bw, bh);
+
+  // 테두리
+  ctx.strokeStyle = onTgt ? '#ff8888' : '#2ecc71';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(bx, by, bw, bh);
+
+  // 텍스트
+  ctx.fillStyle = '#fff';
+  ctx.font = `bold 16px "Courier New"`;
+  ctx.textAlign = 'center';
+  ctx.fillText(onTgt ? '🎯  TAP!' : 'TAP  to  CATCH', W/2, by+34);
+}
+
+// ── 즉시 포획 ─────────────────────────────────────────────────
+function catchAtCrosshair() {
+  let caught = false;
+  enemies.forEach(e => {
+    if(!e.alive || e.hit) return;
+    if(Math.abs(aimX - e.x) < 24 && Math.abs(aimY - e.y) < 30) {
+      e.hit = true; e.hitTimer = 18;
+      score++;
+      spawnParticles(e.x, e.y);
+      caught = true;
+    }
+  });
+  catchFlash = caught ? 8 : 0;
+}
+
+// ── 파티클 ────────────────────────────────────────────────────
+class Particle {
+  constructor(x,y,color) {
+    this.x=x; this.y=y;
+    this.vx=(Math.random()-0.5)*9; this.vy=(Math.random()-0.5)*9-2;
+    this.life=50; this.maxLife=50; this.color=color;
+    this.size=Math.random()*5+2;
+  }
+  update(){ this.x+=this.vx; this.y+=this.vy; this.vy+=0.25; this.life--; }
+  draw(){
+    ctx.globalAlpha=this.life/this.maxLife;
+    ctx.fillStyle=this.color;
+    ctx.fillRect(this.x-this.size/2,this.y-this.size/2,this.size,this.size);
+    ctx.globalAlpha=1;
+  }
+}
+
+function spawnParticles(x,y) {
+  ['#e74c3c','#f39c12','#f1c40f','#fff','#2ecc71','#3498db'].forEach(c=>{
+    for(let i=0;i<3;i++) particles.push(new Particle(x,y,c));
+  });
+}
+
+function spawnEnemy() {
+  enemies.push({
+    x:Math.random()*(W-60)+30, y:-60,
+    w:30, h:58,
+    speed:1.3+Math.random()*0.9+score*0.05,
+    alive:true, hit:false, hitTimer:0
+  });
+}
+
+// ── 게임 리셋 ─────────────────────────────────────────────────
+function resetGame() {
+  score=0; lives=3; enemies=[]; particles=[];
+  spawnInterval=2000; lastEnemyTime=0; warningTimer=0; gameOverAnim=0;
+  fingerGunHoldTimer=0; catchFlash=0; handLostTimer=0;
+  state=S.PLAY;
+}
+
+// ── 조준선 ────────────────────────────────────────────────────
+function isOnTarget() {
+  return enemies.some(e =>
+    e.alive && !e.hit &&
+    Math.abs(aimX - e.x) < 24 && Math.abs(aimY - e.y) < 30
+  );
+}
+
+function drawCrosshair(x, y) {
+  const onTarget = isOnTarget();
+  const pulse = Math.sin(frameCount * 0.18) * 3;
+  const r = onTarget ? 22 + pulse : 20;
+  const col = onTarget ? '#ff4444' : '#00ff88';
+
+  ctx.strokeStyle = col; ctx.lineWidth = onTarget ? 2.5 : 2;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2); ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x-r-8,y); ctx.lineTo(x-r+5,y);
+  ctx.moveTo(x+r-5,y); ctx.lineTo(x+r+8,y);
+  ctx.moveTo(x,y-r-8); ctx.lineTo(x,y-r+5);
+  ctx.moveTo(x,y+r-5); ctx.lineTo(x,y+r+8);
+  ctx.stroke();
+  ctx.fillStyle = col; ctx.fillRect(x-2,y-2,4,4);
+
+  // 타깃 위 표시
+  if(onTarget) {
+    ctx.fillStyle = 'rgba(255,68,68,0.18)';
+    ctx.beginPath(); ctx.arc(x,y,r+4,0,Math.PI*2); ctx.fill();
+  }
+}
+
+// ── 웹캠 렌더 ─────────────────────────────────────────────────
+function drawWebcam() {
+  if(video.readyState>=2) {
+    ctx.save();
+    ctx.translate(W,0); ctx.scale(-1,1);
+    ctx.drawImage(video,0,0,W,H);
+    ctx.restore();
+  } else {
+    ctx.fillStyle='#0d1b2a'; ctx.fillRect(0,0,W,H);
+  }
+}
+
+// ── 손 랜드마크 시각화 ────────────────────────────────────────
+const HAND_CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [0,9],[9,10],[10,11],[11,12],
+  [0,13],[13,14],[14,15],[15,16],
+  [0,17],[17,18],[18,19],[19,20],
+  [5,9],[9,13],[13,17]
+];
+
+function lmToCanvas(lm) {
+  return { x:(1-lm.x)*W, y:lm.y*H };
+}
+
+function drawHandLandmarks() {
+  if(!currentLandmarks) return;
+  const lm=currentLandmarks;
+  ctx.strokeStyle='rgba(0,255,136,0.65)'; ctx.lineWidth=2;
+  HAND_CONNECTIONS.forEach(([a,b])=>{
+    const pa=lmToCanvas(lm[a]),pb=lmToCanvas(lm[b]);
+    ctx.beginPath(); ctx.moveTo(pa.x,pa.y); ctx.lineTo(pb.x,pb.y); ctx.stroke();
+  });
+  lm.forEach((pt,i)=>{
+    const p=lmToCanvas(pt);
+    ctx.fillStyle = i===4?'#e74c3c' : i===8?'#f1c40f' : 'rgba(255,255,255,0.55)';
+    ctx.beginPath(); ctx.arc(p.x,p.y,i===4||i===8?5:3,0,Math.PI*2); ctx.fill();
+  });
+}
+
+// ── HUD ───────────────────────────────────────────────────────
+function drawHUD() {
+  ctx.fillStyle='rgba(0,0,0,0.72)'; ctx.fillRect(0,0,W,52);
+  ctx.fillStyle='#f1c40f'; ctx.font='bold 16px "Courier New"';
+  ctx.textAlign='left'; ctx.fillText(`SCORE: ${score}`,12,32);
+  ctx.textAlign='right'; ctx.fillStyle='#e74c3c'; ctx.font='22px serif';
+  let h='';
+  for(let i=0;i<3;i++) h+=i<lives?'♥ ':'♡ ';
+  ctx.fillText(h.trim(),W-12,34);
+
+  // 손/발사 상태
+  ctx.textAlign='center'; ctx.font='12px "Courier New"';
+  if(fingerGunActive) {
+    ctx.fillStyle = isOnTarget() ? '#ff4444' : '#00ff88';
+    ctx.fillText(isOnTarget() ? '🎯 SPACE 로 잡기!' : '☝ 검지로 조준',W/2,46);
+  } else {
+    ctx.fillStyle='#888';
+    ctx.fillText(handVisible?'손을 카메라에 보여주세요':'손이 보이지 않습니다',W/2,46);
+  }
+}
+
+// ── 타이틀 ────────────────────────────────────────────────────
+const titleBtn={x:W/2-95,y:488,w:190,h:50};
+
+function drawTitle() {
+  // ── 배경 ──
+  ctx.fillStyle='#05050f'; ctx.fillRect(0,0,W,H);
+
+  // 별 (느리게)
+  stars.forEach(s=>{
+    s.y+=s.speed*0.5; if(s.y>H)s.y=0;
+    ctx.fillStyle=`rgba(255,255,255,${0.15+Math.sin(frameCount*0.025+s.x)*0.25})`;
+    ctx.fillRect(s.x,s.y,s.size,s.size);
+  });
+
+  // 배경 낙하 조정식 (반투명)
+  titleBgChars.forEach(c=>{
+    c.y+=c.speed; if(c.y>H+70) c.y=-70;
+    ctx.globalAlpha=c.alpha;
+    drawJeongsik(c.x-15, c.y-29);
+    ctx.globalAlpha=1;
+  });
+
+  // ── 외곽 픽셀 프레임 ──
+  ctx.strokeStyle='#f1c40f'; ctx.lineWidth=3;
+  ctx.strokeRect(8,8,W-16,H-16);
+  ctx.strokeStyle='rgba(241,196,15,0.3)'; ctx.lineWidth=1;
+  ctx.strokeRect(13,13,W-26,H-26);
+  // 코너 장식
+  [[10,10],[W-10,10],[10,H-10],[W-10,H-10]].forEach(([cx,cy])=>{
+    ctx.fillStyle='#f1c40f';
+    ctx.fillRect(cx-5,cy-5,10,10);
+    ctx.fillStyle='#05050f';
+    ctx.fillRect(cx-3,cy-3,6,6);
+  });
+  // 테두리 대시 장식
+  ctx.fillStyle='#e74c3c';
+  for(let i=0;i<W-40;i+=14) {
+    if(i%28<12) { ctx.fillRect(20+i,8,8,3); ctx.fillRect(20+i,H-11,8,3); }
+  }
+  for(let i=0;i<H-40;i+=14) {
+    if(i%28<12) { ctx.fillRect(8,20+i,3,8); ctx.fillRect(W-11,20+i,3,8); }
+  }
+
+  // ── WANTED 배너 ──
+  ctx.fillStyle='#c0392b';
+  ctx.fillRect(22,38,W-44,42);
+  ctx.fillStyle='rgba(255,255,255,0.1)';
+  ctx.fillRect(22,38,W-44,10);
+  ctx.fillStyle='#fff'; ctx.font='bold 21px "Courier New"';
+  ctx.textAlign='center';
+  ctx.letterSpacing='4px';
+  ctx.fillText('★  W A N T E D  ★', W/2, 67);
+  ctx.letterSpacing='0px';
+
+  // ── 메인 타이틀 ──
+  // 조정식을
+  ctx.shadowColor='#f1c40f'; ctx.shadowBlur=30;
+  ctx.fillStyle='#ffd700'; ctx.font='bold 44px "Courier New"';
+  ctx.textAlign='center';
+  ctx.fillText('조정식을', W/2, 136);
+  // 잡아라!
+  ctx.shadowColor='#ff4444'; ctx.shadowBlur=25;
+  ctx.fillStyle='#ff6b35'; ctx.font='bold 50px "Courier New"';
+  ctx.fillText('잡아라!', W/2, 192);
+  ctx.shadowBlur=0;
+
+  // 타이틀 아래 픽셀 구분선
+  ctx.fillStyle='#f1c40f';
+  for(let i=0;i<W-80;i+=10) {
+    if((i+frameCount*2)%20<10) ctx.fillRect(40+i,202,8,3);
+  }
+  ctx.fillStyle='#e74c3c';
+  for(let i=5;i<W-80;i+=10) {
+    if((i+frameCount*2+10)%20<10) ctx.fillRect(40+i,207,8,2);
+  }
+
+  // ── 조정식 캐릭터 (중앙, 바운스) ──
+  const bobY = Math.sin(frameCount*0.065)*7;
+  // 스포트라이트
+  const spot=ctx.createRadialGradient(W/2,252+bobY,0,W/2,252+bobY,85);
+  spot.addColorStop(0,'rgba(241,196,15,0.18)');
+  spot.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=spot; ctx.fillRect(W/2-90,190+bobY,180,130);
+  // 캐릭터 (2배 크기)
+  ctx.save();
+  ctx.translate(W/2, 225+bobY);
+  ctx.scale(1.6,1.6);
+  drawJeongsik(-15,-29);
+  ctx.restore();
+  // 발 밑 그림자
+  ctx.fillStyle='rgba(0,0,0,0.35)';
+  ctx.beginPath(); ctx.ellipse(W/2,295+bobY,22,5,0,0,Math.PI*2); ctx.fill();
+
+  // ── HOW TO PLAY ──
+  ctx.fillStyle='rgba(0,0,10,0.82)'; ctx.fillRect(28,315,W-56,132);
+  ctx.strokeStyle='#00ff88'; ctx.lineWidth=1.5; ctx.strokeRect(28,315,W-56,132);
+  // 헤더
+  ctx.fillStyle='#00ff88'; ctx.fillRect(28,315,W-56,22);
+  ctx.fillStyle='#000'; ctx.font='bold 12px "Courier New"'; ctx.textAlign='center';
+  ctx.fillText('HOW  TO  PLAY', W/2, 331);
+  // 내용
+  const rows=[
+    {c:'#fff',   f:'14px "Courier New"', t:'☝  검지손가락으로 조준선 이동',   y:360},
+    {c:'#f39c12',f:'14px "Courier New"', t:'SPACE  →  조정식 즉시 포획!',    y:384},
+    {c:'#e74c3c',f:'13px "Courier New"', t:'♥♥♥  목숨 3개  |  바닥 닿으면 -1',y:408},
+    {c:'#7f8c8d',f:'11px "Courier New"', t:'손가락 총 1.5초 유지 → 자동 시작', y:430},
+  ];
+  ctx.textAlign='center';
+  rows.forEach(r=>{ ctx.fillStyle=r.c; ctx.font=r.f; ctx.fillText(r.t,W/2,r.y); });
+
+  // ── 시작 버튼 ──
+  const p=Math.sin(frameCount*0.07);
+  ctx.shadowColor='#27ae60'; ctx.shadowBlur=12+p*12;
+  ctx.fillStyle=`rgb(30,${110+~~(p*25)},75)`;
+  ctx.fillRect(titleBtn.x,titleBtn.y,titleBtn.w,titleBtn.h);
+  ctx.shadowBlur=0;
+  ctx.strokeStyle='#2ecc71'; ctx.lineWidth=2;
+  ctx.strokeRect(titleBtn.x,titleBtn.y,titleBtn.w,titleBtn.h);
+  // 버튼 하이라이트
+  ctx.fillStyle='rgba(255,255,255,0.08)';
+  ctx.fillRect(titleBtn.x+2,titleBtn.y+2,titleBtn.w-4,titleBtn.h/2-2);
+  ctx.fillStyle='#fff'; ctx.font='bold 20px "Courier New"'; ctx.textAlign='center';
+  ctx.fillText('▶  게임 시작', W/2, titleBtn.y+33);
+
+  // ── 하단 힌트 (깜빡) ──
+  if(Math.sin(frameCount*0.06)>-0.3) {
+    ctx.fillStyle='rgba(255,255,255,0.45)';
+    ctx.font='11px "Courier New"'; ctx.textAlign='center';
+    ctx.fillText('웹캠 권한이 필요합니다', W/2, titleBtn.y+68);
+  }
+
+  // ── CRT 스캔라인 오버레이 ──
+  for(let y=0;y<H;y+=3) {
+    ctx.fillStyle='rgba(0,0,0,0.06)';
+    ctx.fillRect(0,y,W,1);
+  }
+}
+
+// ── 로딩 ──────────────────────────────────────────────────────
+function drawLoading() {
+  ctx.fillStyle='#0a0a1a'; ctx.fillRect(0,0,W,H);
+  stars.forEach(s=>{
+    s.y+=s.speed; if(s.y>H)s.y=0;
+    ctx.fillStyle='rgba(255,255,255,0.4)';
+    ctx.fillRect(s.x,s.y,s.size,s.size);
+  });
+  ctx.fillStyle='#fff'; ctx.font='20px "Courier New"'; ctx.textAlign='center';
+  ctx.fillText('웹캠 연결 중',W/2,H/2-10);
+  ctx.fillStyle='#00ff88';
+  ctx.fillText('.'.repeat((~~(frameCount/8))%5),W/2,H/2+24);
+}
+
+// ── 가이드 ────────────────────────────────────────────────────
+function drawGuide() {
+  drawWebcam();
+  ctx.fillStyle='rgba(0,0,0,0.55)'; ctx.fillRect(0,0,W,H);
+
+  ctx.fillStyle='#f1c40f'; ctx.font='bold 21px "Courier New"'; ctx.textAlign='center';
+  ctx.fillText('손가락 총을 들어주세요',W/2,72);
+
+  // 안내 박스
+  ctx.fillStyle='rgba(0,0,0,0.75)'; ctx.fillRect(35,95,W-70,155);
+  ctx.strokeStyle='#00ff88'; ctx.lineWidth=1.5; ctx.strokeRect(35,95,W-70,155);
+  ctx.textAlign='center';
+  const guide=[
+    {y:128,c:'#fff',  t:'☝  검지: 앞으로 쭉 뻗기'},
+    {y:155,c:'#fff',  t:'👍  엄지: 위로 올리기'},
+    {y:182,c:'#aaa',  t:'✊  나머지 손가락: 모두 접기'},
+    {y:215,c:'#00ff88',t:'→ 손가락 총(🔫) 완성!'},
+  ];
+  guide.forEach(g=>{ ctx.fillStyle=g.c; ctx.font='15px "Courier New"'; ctx.fillText(g.t,W/2,g.y); });
+
+  // 손 시각화
+  if(currentLandmarks) drawHandLandmarks();
+
+  // 진행 상태
+  const by=290;
+  if(fingerGunActive) {
+    const pct=fingerGunHoldTimer/HOLD_FRAMES_NEEDED;
+    ctx.fillStyle='#fff'; ctx.font='13px "Courier New"'; ctx.textAlign='center';
+    ctx.fillText('손가락 총 감지! 유지하세요...',W/2,by-12);
+
+    const bw=280,bh=18,bx=(W-bw)/2;
+    ctx.fillStyle='rgba(0,200,100,0.15)'; ctx.fillRect(bx,by,bw,bh);
+    ctx.fillStyle='#00ff88'; ctx.fillRect(bx,by,bw*pct,bh);
+    ctx.strokeStyle='#00ff88'; ctx.lineWidth=1; ctx.strokeRect(bx,by,bw,bh);
+  } else if(handVisible) {
+    ctx.fillStyle='#f39c12'; ctx.font='14px "Courier New"'; ctx.textAlign='center';
+    ctx.fillText('손 감지됨 — 총 모양으로 바꿔보세요!',W/2,by+10);
+  } else {
+    ctx.fillStyle='#e74c3c'; ctx.font='14px "Courier New"'; ctx.textAlign='center';
+    ctx.fillText('카메라에 손이 보이지 않습니다',W/2,by+10);
+  }
+}
+
+// ── 게임 렌더 ─────────────────────────────────────────────────
+function drawGame() {
+  drawWebcam();
+  ctx.fillStyle='rgba(8,8,22,0.38)'; ctx.fillRect(0,0,W,H);
+
+  // 위험 바닥선
+  ctx.strokeStyle='#e74c3c'; ctx.setLineDash([8,4]); ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(0,H-52); ctx.lineTo(W,H-52); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle='rgba(231,76,60,0.12)'; ctx.fillRect(0,H-52,W,52);
+  ctx.fillStyle='rgba(231,76,60,0.75)'; ctx.font='11px "Courier New"'; ctx.textAlign='center';
+  ctx.fillText('DANGER ZONE',W/2,H-34);
+
+  // 적 렌더
+  enemies.forEach(e=>{ if(e.alive||e.hit) drawJeongsik(e.x-15,e.y-29,e.hit); });
+
+  // 파티클
+  particles.forEach(p=>p.draw());
+
+  // 손 랜드마크 (가이드에서만 전체, 게임 중 검지만)
+  if(currentLandmarks) drawHandLandmarks();
+
+  // 조준선
+  if(fingerGunActive) {
+    drawCrosshair(aimX, aimY);
+  } else {
+    ctx.fillStyle='rgba(0,0,0,0.5)'; ctx.fillRect(0,H/2-22,W,44);
+    ctx.fillStyle='#f39c12'; ctx.font='14px "Courier New"'; ctx.textAlign='center';
+    ctx.fillText('검지를 카메라에 보여주세요',W/2,H/2+5);
+  }
+
+  // 모바일 탭 버튼
+  drawTapBtn();
+
+  // 포획 성공 플래시 (초록)
+  if(catchFlash>0) {
+    ctx.fillStyle=`rgba(46,204,113,${catchFlash/8*0.3})`;
+    ctx.fillRect(0,0,W,H); catchFlash--;
+  }
+
+  // 바닥 닿음 경고 플래시 (빨강)
+  if(warningTimer>0) {
+    ctx.fillStyle=`rgba(231,76,60,${warningTimer/25*0.45})`;
+    ctx.fillRect(0,0,W,H);
+    warningTimer--;
+  }
+
+  drawHUD();
+}
+
+// ── 게임오버 ──────────────────────────────────────────────────
+const retryBtn={x:W/2-95,y:450,w:190,h:48};
+
+function drawGameOver() {
+  ctx.fillStyle='rgba(0,0,0,0.82)'; ctx.fillRect(0,0,W,H);
+  gameOverAnim=Math.min(gameOverAnim+3,100);
+  const prog=gameOverAnim/100;
+
+  const bx=W/2-165,by=150,bw=330,bh=310;
+  ctx.fillStyle='#0a0a1a'; ctx.fillRect(bx,by*prog,bw,bh);
+  ctx.strokeStyle='#e74c3c'; ctx.lineWidth=3; ctx.strokeRect(bx,by*prog,bw,bh);
+
+  if(gameOverAnim<65) return;
+
+  ctx.fillStyle='#e74c3c'; ctx.font='bold 30px "Courier New"'; ctx.textAlign='center';
+  ctx.fillText('GAME OVER',W/2,228);
+  ctx.fillStyle='#95a5a6'; ctx.font='14px "Courier New"';
+  ctx.fillText('조정식이 탈출했습니다!',W/2,262);
+  ctx.fillStyle='#f1c40f'; ctx.font='bold 24px "Courier New"';
+  ctx.fillText(`최종 점수: ${score}`,W/2,315);
+  const s=Math.min(5,~~(score/3));
+  ctx.font='24px serif'; ctx.fillText('★'.repeat(s)+'☆'.repeat(5-s),W/2,355);
+
+  const pulse=Math.sin(frameCount*0.08)*5;
+  ctx.fillStyle='#27ae60'; ctx.fillRect(retryBtn.x,retryBtn.y+pulse,retryBtn.w,retryBtn.h);
+  ctx.fillStyle='#fff'; ctx.font='bold 15px "Courier New"'; ctx.textAlign='center';
+  ctx.fillText('[ 다시 도전하기 ]',W/2,retryBtn.y+32+pulse);
+
+  // 게임오버에서도 손 안내
+  ctx.fillStyle='#7f8c8d'; ctx.font='11px "Courier New"';
+  ctx.fillText('버튼 클릭 또는 손가락 총 1.5초 → 재시작',W/2,retryBtn.y+70);
+}
+
+// ── 제스처 감지 (3D 거리 기반 — 각도 무관) ───────────────────
+// 스무딩: 최근 N프레임 다수결로 흔들림 방지
+const HIST = 6;
+const gHist = { gun: Array(HIST).fill(0) };
+let gIdx = 0;
+
+function smoothed(key, raw) {
+  gHist[key][gIdx % HIST] = raw ? 1 : 0;
+  return gHist[key].reduce((s,v)=>s+v,0) >= Math.ceil(HIST * 0.55);
+}
+
+function detectGestures(lm) {
+  // 3D 유클리드 거리 (z는 1.5× 가중치 — MediaPipe z 정밀도 보정)
+  const d3 = (a, b) => Math.hypot(
+    lm[a].x - lm[b].x,
+    lm[a].y - lm[b].y,
+    (lm[a].z - lm[b].z) * 1.5
+  );
+
+  // 검지 펴짐: MCP(5)→tip(8) 3D 거리 OR z축(카메라 방향)
+  const indexExtended = d3(5, 8) > 0.15 || (lm[5].z - lm[8].z) > 0.04;
+
+  // 엄지 위: tip(4)이 MCP(2)보다 위(y↑) 또는 카메라 방향(z↑)
+  const thumbUp = lm[4].y < lm[2].y - 0.01 || (lm[2].z - lm[4].z) > 0.03;
+
+  // 중·약·소지 접힘: MCP→tip 3D 거리가 짧으면 접힌 것 (완전히 쥐지 않아도 OK)
+  const midCurl  = d3(9,  12) < 0.22;
+  const ringCurl = d3(13, 16) < 0.22;
+  const pinCurl  = d3(17, 20) < 0.22;
+
+  return {
+    isGun: indexExtended && thumbUp && midCurl && ringCurl && pinCurl,
+  };
+}
+
+// ── MediaPipe 콜백 ────────────────────────────────────────────
+function onResults(results) {
+  const hasHand = results.multiHandLandmarks && results.multiHandLandmarks.length > 0;
+  handVisible = hasHand;
+
+  if(hasHand) {
+    handLostTimer = 0;
+    currentLandmarks = results.multiHandLandmarks[0];
+    const lm = currentLandmarks;
+
+    if(state === S.PLAY) {
+      // 게임 중: 검지(8번) 위치만 추적, 손 모양 체크 없음
+      fingerGunActive = true;
+      const tip = lmToCanvas(lm[8]);
+      aimX = tip.x; aimY = tip.y;
+
+    } else {
+      // 가이드/게임오버: 손가락 총 포즈 감지
+      const raw = detectGestures(lm);
+      gIdx++;
+      const isGun = smoothed('gun', raw.isGun);
+      fingerGunActive = isGun;
+
+      if(fingerGunActive) {
+        const tip = lmToCanvas(lm[8]);
+        aimX = tip.x; aimY = tip.y;
+      }
+
+      if((state===S.GUIDE || state===S.OVER) && fingerGunActive) {
+        fingerGunHoldTimer++;
+        if(fingerGunHoldTimer >= HOLD_FRAMES_NEEDED) resetGame();
+      } else if(state===S.GUIDE || state===S.OVER) {
+        fingerGunHoldTimer = Math.max(0, fingerGunHoldTimer-3);
+      }
+    }
+
+  } else {
+    // 손이 사라짐: grace period 동안은 마지막 위치 유지
+    handLostTimer++;
+    if(handLostTimer > HAND_GRACE) {
+      gHist.gun.fill(0);
+      currentLandmarks = null;
+      fingerGunActive  = false;
+      if(state===S.GUIDE || state===S.OVER)
+        fingerGunHoldTimer = Math.max(0, fingerGunHoldTimer-3);
+    }
+  }
+}
+
+// ── MediaPipe 초기화 ──────────────────────────────────────────
+function initMediaPipe() {
+  state = S.LOADING;
+
+  const hands = new Hands({
+    locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+  });
+  hands.setOptions({
+    maxNumHands:1,
+    modelComplexity:1,
+    minDetectionConfidence:0.7,
+    minTrackingConfidence:0.4   // 낮게 → 손 일부가 화면 밖이어도 추적 유지
+  });
+  hands.onResults(onResults);
+
+  const cam = new Camera(video, {
+    onFrame: async () => await hands.send({image:video}),
+    width:480, height:640
+  });
+  cam.start()
+    .then(()=>{ state=S.GUIDE; })
+    .catch(err=>{ console.error('웹캠 오류:', err); state=S.PLAY; });
+}
+
+// ── 입력 통합 (클릭 + 터치 공통) ─────────────────────────────
+function handleInput(tx, ty) {
+  if(state===S.TITLE) {
+    if(tx>=titleBtn.x && tx<=titleBtn.x+titleBtn.w &&
+       ty>=titleBtn.y && ty<=titleBtn.y+titleBtn.h)
+      initMediaPipe();
+    return;
+  }
+  if(state===S.PLAY) {
+    if(fingerGunActive) catchAtCrosshair();
+    return;
+  }
+  if(state===S.OVER) {
+    if(tx>=retryBtn.x && tx<=retryBtn.x+retryBtn.w &&
+       ty>=retryBtn.y && ty<=retryBtn.y+retryBtn.h) {
+      fingerGunHoldTimer=0; state=S.GUIDE;
+    }
+    return;
+  }
+}
+
+function canvasCoords(clientX, clientY) {
+  const r = canvas.getBoundingClientRect();
+  return [(clientX-r.left)*(W/r.width), (clientY-r.top)*(H/r.height)];
+}
+
+// 스페이스바 (데스크탑)
+document.addEventListener('keydown', e=>{
+  if(e.code==='Space') { e.preventDefault(); handleInput(aimX, aimY); }
+});
+
+// 클릭 (데스크탑)
+canvas.addEventListener('click', e=>{
+  handleInput(...canvasCoords(e.clientX, e.clientY));
+});
+
+// 터치 (모바일) — passive:false 로 스크롤 방지
+canvas.addEventListener('touchstart', e=>{
+  e.preventDefault();
+  const t = e.touches[0];
+  handleInput(...canvasCoords(t.clientX, t.clientY));
+}, {passive:false});
+
+// ── 메인 루프 ─────────────────────────────────────────────────
+requestAnimationFrame(function loop(ts) {
+  frameCount++;
+
+  if(state===S.TITLE) {
+    drawTitle();
+  } else if(state===S.LOADING) {
+    drawLoading();
+  } else if(state===S.GUIDE) {
+    drawGuide();
+  } else if(state===S.PLAY || state===S.OVER) {
+
+    if(state===S.PLAY) {
+      // 적 스폰
+      if(ts-lastEnemyTime > spawnInterval) {
+        spawnEnemy(); lastEnemyTime=ts;
+        spawnInterval=Math.max(650, spawnInterval-18);
+      }
+      // 적 업데이트
+      enemies.forEach(e=>{
+        if(!e.alive&&!e.hit) return;
+        e.y+=e.speed;
+        if(e.hit){ e.hitTimer--; if(e.hitTimer<=0)e.alive=false; return; }
+        if(e.y>H-52) {
+          e.alive=false; lives=Math.max(0,lives-1);
+          warningTimer=25;
+          if(lives<=0) state=S.OVER;
+        }
+      });
+      enemies=enemies.filter(e=>e.alive||e.hit);
+
+      // 파티클
+      particles.forEach(p=>p.update());
+      particles=particles.filter(p=>p.life>0);
+    }
+
+    drawGame();
+    if(state===S.OVER) drawGameOver();
+  }
+
+  requestAnimationFrame(loop);
+});
+</script>
+</body>
+</html>
